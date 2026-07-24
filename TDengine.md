@@ -601,9 +601,142 @@ Join
 
 匹配机制: 使用 `FSplFindSplitNode` 回调函数判断节点是否需要切分，递归遍历计划树查找匹配节点。
 
-### 4.3 切分规则详解 （标记）
+### 4.3 操作流切分与数据流切分（标记）
 
-#### 4.3.1 SuperTableSplit（超级表切分）
+TDengine的切分处理可以分为两大类：操作流切分和数据流切分。这两种切分在切分阶段混合进行，共同完成分布式查询计划的构建。
+
+#### 4.3.1 操作流切分（根据操作阻塞逻辑进行切分）
+
+操作流切分是指根据算子的阻塞特性，将阻塞算子拆分为部分执行（Partial）和合并（Merge）两部分，实现算子的并行化执行。
+
+操作流切分的类型：
+
+1. Agg节点切分（`stbSplSplitAggNode`）
+   - 创建 `PartAgg`（部分聚合）和 `MergeAgg`（合并聚合）
+   - 切分过程：
+     - 操作流切分：将 `Agg` 拆分为 `MergeAgg`（上层）和 `PartAgg`（下层）
+     - 数据流切分：将 `Scan` 按vgroup切分，每个vgroup的子计划都包含 `PartAgg`
+     - 创建 `Exchange` 节点连接 `MergeAgg` 和多个包含 `PartAgg` 的子计划
+   - 示例：`Agg -> Scan` 切分为 `MergeAgg -> Exchange -> [PartAgg -> Scan(vg1), PartAgg -> Scan(vg2), PartAgg -> Scan(vg3)]`
+   - 注意：这不是简单的"下推"，而是操作流切分（拆分算子）和数据流切分（切分数据）的混合过程
+
+2. Sort节点切分（`stbSplSplitSortNode`）
+   - 创建 `PartSort`（部分排序）和 `SortMerge`（排序合并）
+   - 切分过程：
+     - 操作流切分：将 `Sort` 拆分为 `SortMerge`（上层）和 `PartSort`（下层）
+     - 数据流切分：将 `Scan` 按vgroup切分，每个vgroup的子计划都包含 `PartSort`
+     - 创建 `Exchange` 节点连接 `SortMerge` 和多个包含 `PartSort` 的子计划
+   - 示例：`Sort -> Scan` 切分为 `SortMerge -> Exchange -> [PartSort -> Scan(vg1), PartSort -> Scan(vg2), PartSort -> Scan(vg3)]`
+
+3. Window节点切分（`stbSplSplitWindowNode`）
+   - 切分窗口函数，创建部分窗口和合并窗口
+
+4. Partition节点切分（`stbSplSplitPartitionNode`）
+   - 切分分区节点
+
+5. Join节点切分（`stbSplSplitJoinNode`）
+   - 切分连接的左右子节点，分别处理
+
+操作流切分的目的：
+- 将阻塞算子（需要等待所有输入数据才能输出结果的算子）并行化
+- 减少单个节点的计算压力
+- 提高查询的并行度和执行效率
+
+#### 4.3.2 数据流切分（数据分成多份，在多个节点上）
+
+数据流切分是指将数据按照分布（vgroup）切分，实现数据的并行处理。
+
+数据流切分的类型：
+
+1. Scan节点切分（`stbSplSplitScanNode`）
+   - 按vgroup切分扫描节点
+   - 示例：`Scan(vgroups: [vg1, vg2, vg3])` 切分为多个 `Scan(vg1)`, `Scan(vg2)`, `Scan(vg3)`
+
+2. VirtualScan切分（`virtualTableSplit`）
+   - 按子表切分虚拟表扫描
+
+3. 扩展阶段的数据流切分（`scaleOutLogicPlan`）
+   - 按vgroup扩展子计划，为每个vgroup创建独立的子计划副本
+   - 这是最后的数据流切分步骤
+
+数据流切分的目的：
+- 将数据分布到多个节点并行处理
+- 利用数据本地性，减少数据传输
+- 实现水平扩展，提高查询吞吐量
+
+#### 4.3.3 切分顺序与混合切分
+
+切分规则的应用顺序：
+
+切分规则按以下顺序迭代应用（直到无法继续切分）：
+
+```2114:2124:source/libs/planner/src/planSpliter.c
+static const SSplitRule splitRuleSet[] = {
+  {.pName = "SuperTableSplit",        .splitFunc = stableSplit},
+  {.pName = "SingleTableJoinSplit",   .splitFunc = singleTableJoinSplit},
+  {.pName = "UnionAllSplit",          .splitFunc = unionAllSplit},
+  {.pName = "UnionDistinctSplit",     .splitFunc = unionDistinctSplit},
+  {.pName = "SmaIndexSplit",          .splitFunc = smaIndexSplit}, // not used yet
+  {.pName = "InsertSelectSplit",      .splitFunc = insertSelectSplit},
+  {.pName = "VirtualtableSplit",      .splitFunc = virtualTableSplit},
+  {.pName = "MergeAggColsSplit",      .splitFunc = mergeAggColsSplit},
+  {.pName = "DynVirtualScanSplit",    .splitFunc = dynVirtualScanSplit},
+};
+```
+
+SuperTableSplit中的混合切分：
+
+在 `SuperTableSplit` 中，操作流切分和数据流切分是混合进行的，不是严格先操作流后数据流：
+
+1. 先进行操作流切分：识别阻塞算子（Agg、Sort、Window等），创建Part/Merge结构
+2. 同时进行数据流切分：在创建子计划时，按vgroup切分Scan节点
+3. 示例：`Agg -> Scan` 的切分过程：
+   - 操作流切分：创建 `MergeAgg` 和 `PartAgg`
+   - 数据流切分：将 `Scan` 按vgroup切分为多个 `Scan` 子计划
+   - 最终结果：`MergeAgg -> Exchange -> [PartAgg -> Scan(vg1), PartAgg -> Scan(vg2), PartAgg -> Scan(vg3)]`
+
+扩展阶段的纯数据流切分：
+
+扩展阶段（`scaleOutLogicPlan`）是纯数据流切分：
+- 将包含多个vgroup的子计划按vgroup扩展
+- 为每个vgroup创建独立的子计划副本
+- 这是最后的数据流切分步骤
+
+#### 4.3.4 完整切分流程示例
+
+以 `SELECT SUM(value) FROM stable GROUP BY tag1` 为例，展示操作流和数据流切分的完整过程：
+
+```
+步骤1: 逻辑计划构建
+  Agg (SUM, GROUP BY tag1)
+    └─ Scan (stable: s1, vgroups: [vg1, vg2, vg3])
+
+步骤2: 切分阶段（混合切分）
+  MergeAgg (SUM)  ← 操作流切分：创建Merge节点
+    └─ Exchange
+        └─ PartAgg (SUM, GROUP BY tag1) -> Scan (vgroups: [vg1, vg2, vg3])
+            ↑ 操作流切分：创建Part节点    ↑ 数据流切分：保留vgroup列表
+
+步骤3: 扩展阶段（纯数据流切分）
+  MergeAgg (SUM)
+    └─ Exchange
+        ├─ PartAgg -> Scan (vg1)  ← 数据流切分：为每个vgroup创建副本
+        ├─ PartAgg -> Scan (vg2)
+        └─ PartAgg -> Scan (vg3)
+```
+
+总结：
+
+1. 操作流切分：针对Agg、Sort、Window、Partition、Join等阻塞算子，创建Part/Merge结构
+2. 数据流切分：针对Scan节点按vgroup切分，以及扩展阶段的vgroup副本创建
+3. 切分顺序：混合进行，在`SuperTableSplit`中同时处理；扩展阶段是最后的数据流切分
+4. 设计优势：职责分离，切分关注算子结构，扩展关注数据分布，便于维护和优化
+
+这种混合设计既保证了阻塞算子的并行化（操作流切分），又实现了数据的分布式处理（数据流切分），两者协同完成分布式查询计划的构建。
+
+### 4.4 切分规则详解
+
+#### 4.4.1 SuperTableSplit（超级表切分）
 
 函数: `stableSplit`、`stbSplFindSplitNode`
 
@@ -630,13 +763,14 @@ SuperTableSplit不仅根据数据分区（vgroup）进行切分，更重要的�
 Scan (stable: s1, vgroups: [vg1, vg2, vg3])
 ```
 
-切分后:
+切分后（切分阶段）:
 ```
 Exchange
-  ├─ Scan (vg1)  // 子计划1
-  ├─ Scan (vg2)  // 子计划2
-  └─ Scan (vg3)  // 子计划3
+  └─ Subplan (type: SCAN, vgroups: [vg1, vg2, vg3])  // 只有一个子计划，包含所有vgroup
+      └─ Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])  // Scan节点仍包含所有vgroup
 ```
+
+**注意**：切分阶段只创建一个子计划，该子计划包含所有vgroup信息。真正的vgroup拆分发生在扩展阶段。
 
 示例 - Agg节点切分（简单情况）:
 
@@ -646,14 +780,16 @@ Agg (SUM, GROUP BY tag1)
   └─ Scan (stable: s1, vgroups: [vg1, vg2, vg3])
 ```
 
-切分后:
+切分后（切分阶段）:
 ```
 MergeAgg (SUM)
   └─ Exchange
-      ├─ PartAgg (SUM, GROUP BY tag1) -> Scan (vg1)  // 子计划1
-      ├─ PartAgg (SUM, GROUP BY tag1) -> Scan (vg2)  // 子计划2
-      └─ PartAgg (SUM, GROUP BY tag1) -> Scan (vg3)  // 子计划3
+      └─ Subplan (type: SCAN, vgroups: [vg1, vg2, vg3])  // 只有一个子计划，包含所有vgroup
+          └─ PartAgg (SUM, GROUP BY tag1) -> Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])
+              ↑ 操作流切分：创建PartAgg    ↑ 数据流切分：保留所有vgroup
 ```
+
+**注意**：切分阶段只创建一个子计划，该子计划包含所有vgroup信息。真正的vgroup拆分发生在扩展阶段。
 
 示例 - Agg节点切分（复杂情况：Agg下有Sort节点）:
 
@@ -664,17 +800,17 @@ Agg (SUM, GROUP BY tag1)
       └─ Scan (stable: s1, vgroups: [vg1, vg2, vg3])
 ```
 
-切分后:
+切分后（切分阶段）:
 ```
 MergeAgg (SUM)
   └─ SortMerge (ORDER BY tag1, ts, mergeKeys: [tag1, ts])  // 有序合并
       └─ Exchange
-          ├─ PartAgg (SUM, GROUP BY tag1) -> PartSort (ORDER BY tag1, ts) -> Scan (vg1)  // 子计划1
-          ├─ PartAgg (SUM, GROUP BY tag1) -> PartSort (ORDER BY tag1, ts) -> Scan (vg2)  // 子计划2
-          └─ PartAgg (SUM, GROUP BY tag1) -> PartSort (ORDER BY tag1, ts) -> Scan (vg3)  // 子计划3
+          └─ Subplan (type: SCAN, vgroups: [vg1, vg2, vg3])  // 只有一个子计划，包含所有vgroup
+              └─ PartAgg (SUM, GROUP BY tag1) -> PartSort (ORDER BY tag1, ts) -> Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])
+                  ↑ 操作流切分：创建PartAgg和PartSort    ↑ 数据流切分：保留所有vgroup
 ```
 
-说明: 当Agg下有Sort节点时，切分会创建`PartAgg -> PartSort -> Scan`的算子链，并在MergeAgg下创建SortMerge节点进行有序合并。
+说明: 当Agg下有Sort节点时，切分会创建`PartAgg -> PartSort -> Scan`的算子链，并在MergeAgg下创建SortMerge节点进行有序合并。但切分阶段只创建一个子计划，包含所有vgroup信息。
 
 示例 - Sort节点切分（简单情况）:
 
@@ -684,14 +820,16 @@ Sort (ORDER BY ts DESC)
   └─ Scan (stable: s1, vgroups: [vg1, vg2, vg3])
 ```
 
-切分后:
+切分后（切分阶段）:
 ```
 SortMerge (ORDER BY ts DESC, mergeKeys: [ts])
   └─ Exchange
-      ├─ PartSort (ORDER BY ts DESC) -> Scan (vg1)  // 子计划1
-      ├─ PartSort (ORDER BY ts DESC) -> Scan (vg2)  // 子计划2
-      └─ PartSort (ORDER BY ts DESC) -> Scan (vg3)  // 子计划3
+      └─ Subplan (type: SCAN, vgroups: [vg1, vg2, vg3])  // 只有一个子计划，包含所有vgroup
+          └─ PartSort (ORDER BY ts DESC) -> Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])
+              ↑ 操作流切分：创建PartSort    ↑ 数据流切分：保留所有vgroup
 ```
+
+**注意**：切分阶段只创建一个子计划，该子计划包含所有vgroup信息。真正的vgroup拆分发生在扩展阶段。
 
 示例 - Sort节点切分（复杂情况：Sort下有Project节点）:
 
@@ -759,7 +897,7 @@ Join (INNER)
 
 说明: 当Join下有Agg节点时，会先切分Agg节点，创建PartAgg和MergeAgg，然后再切分Join节点。
 
-#### 4.3.2 SingleTableJoinSplit（单表连接切分）
+#### 4.4.2 SingleTableJoinSplit（单表连接切分）
 
 函数: `singleTableJoinSplit`、`sigTbJoinSplFindSplitNode`
 
@@ -802,7 +940,7 @@ Join (single table)
 - 右表切分为子计划，通过Exchange节点交换数据
 - 这样可以实现连接的并行执行，同时保持左表数据的本地性
 
-#### 4.3.3 UnionAllSplit（Union All切分）
+#### 4.4.3 UnionAllSplit（Union All切分）
 
 函数: `unionAllSplit`、`unAllSplFindSplitNode`
 
@@ -838,7 +976,7 @@ UnionAll vs UnionDistinct:
 - UnionAll: 直接合并结果，不去重，表现为Project节点
 - UnionDistinct: 需要去重，表现为Agg节点，分组键为所有投影列
 
-#### 4.3.4 UnionDistinctSplit（Union Distinct切分）
+#### 4.4.4 UnionDistinctSplit（Union Distinct切分）
 
 函数: `unionDistinctSplit`、`unDistSplFindSplitNode`
 
@@ -888,7 +1026,7 @@ Agg节点的工作方式:
 - 每个分组只保留一行，实现去重效果
 - 多个子查询的结果通过Exchange节点汇总到Agg节点进行去重
 
-#### 4.3.5 VirtualtableSplit（虚拟表切分）
+#### 4.4.5 VirtualtableSplit（虚拟表切分）
 
 函数: `virtualTableSplit`、`virtualTableFindSplitNode`
 
@@ -918,7 +1056,7 @@ VirtualScan (超级表s1)
       └─ Subplan3 -> Scan (t3)  // 子计划3
 ```
 
-#### 4.3.6 MergeAggColsSplit（合并聚合列切分）
+#### 4.4.6 MergeAggColsSplit（合并聚合列切分）
 
 函数: `mergeAggColsSplit`、`mergeAggColsFindSplitNode`
 
@@ -948,7 +1086,7 @@ Merge (colsMerge=true)
       └─ Subplan1 -> Agg (cols函数) -> Scan (t1)  // 切分为子计划
 ```
 
-#### 4.3.7 DynVirtualScanSplit（动态虚拟扫描切分）
+#### 4.4.7 DynVirtualScanSplit（动态虚拟扫描切分）
 
 函数: `dynVirtualScanSplit`
 
@@ -975,13 +1113,161 @@ DynQueryCtrl (DYN_QTYPE_VTB_SCAN)
       └─ Subplan3 -> VirtualScan (vg3)  // 子计划3
 ```
 
-### 4.4 切分后的结构
+### 4.5 stableSplit中Scan节点切分与计划扩展的区别
+
+`stableSplit` 针对Scan节点的切分和计划扩展（`scaleOutLogicPlan`）是两个不同阶段的操作，它们有本质的区别：
+
+#### 4.5.1 stableSplit中的Scan节点切分（切分阶段）
+
+**函数**: `stbSplSplitScanNode`、`splCreateScanSubplan`
+
+**切分过程**:
+1. 创建Exchange节点，将Scan节点从父计划中分离
+2. 调用 `splCreateScanSubplan` 创建一个Scan子计划
+3. 调用 `splSetSubplanVgroups` 将Scan节点的 `pVgroupList`（包含所有vgroup）交换到子计划的 `pVgroupList` 中
+4. 设置子计划类型为 `SUBPLAN_TYPE_SCAN`
+
+**关键特点**:
+- **只创建一个子计划**：无论有多少个vgroup，切分阶段只创建一个子计划
+- **子计划包含所有vgroup信息**：子计划的 `pVgroupList` 包含所有vgroup（如 `[vg1, vg2, vg3]`）
+- **Scan节点仍包含所有vgroup**：子计划中的Scan节点的 `pVgroupList` 也包含所有vgroup
+- **创建Exchange节点**：用于连接父计划和Scan子计划
+
+**代码位置**:
+```80:95:source/libs/planner/src/planSpliter.c
+static SLogicSubplan* splCreateScanSubplan(SSplitContext* pCxt, SLogicNode* pNode, int32_t flag) {
+  SLogicSubplan* pSubplan = NULL;
+  terrno = nodesMakeNode(QUERY_NODE_LOGIC_SUBPLAN, (SNode**)&pSubplan);
+  if (NULL == pSubplan) {
+    return NULL;
+  }
+  pSubplan->id.queryId = pCxt->queryId;
+  pSubplan->id.groupId = pCxt->groupId;
+  // TODO(smj):refact here.
+  pSubplan->subplanType = nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN ? SUBPLAN_TYPE_MERGE : SUBPLAN_TYPE_SCAN;
+  pSubplan->pNode = pNode;
+  pSubplan->pNode->pParent = NULL;
+  splSetSubplanVgroups(pSubplan, pNode);
+  SPLIT_FLAG_SET_MASK(pSubplan->splitFlag, flag);
+  return pSubplan;
+}
+```
+
+```66:78:source/libs/planner/src/planSpliter.c
+static void splSetSubplanVgroups(SLogicSubplan* pSubplan, SLogicNode* pNode) {
+  if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pNode)) {
+    TSWAP(pSubplan->pVgroupList, ((SScanLogicNode*)pNode)->pVgroupList);
+  } else if (QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pNode)) {
+    // do nothing, since virtual table scan node is SUBPLAN_TYPE_MERGE
+  } else if (QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType(pNode) && ((SDynQueryCtrlLogicNode *)pNode)->qType == DYN_QTYPE_VTB_SCAN) {
+    TSWAP(pSubplan->pVgroupList, ((SDynQueryCtrlLogicNode*)pNode)->vtbScan.pVgroupList);
+  } else {
+    if (1 == LIST_LENGTH(pNode->pChildren)) {
+      splSetSubplanVgroups(pSubplan, (SLogicNode*)nodesListGetNode(pNode->pChildren, 0));
+    }
+  }
+}
+```
+
+#### 4.5.2 计划扩展（扩展阶段）
+
+**函数**: `scaleOutByVgroups`、`scaleOutForScan`
+
+**扩展过程**:
+1. 检查子计划的 `pVgroupList`，如果存在多个vgroup，则进行扩展
+2. 遍历 `pVgroupList` 中的每个vgroup
+3. 为每个vgroup调用 `singleCloneSubLogicPlan` 创建一个子计划副本
+4. 调用 `setScanVgroup` 将每个副本的Scan节点设置为只包含一个vgroup
+5. 将所有副本添加到同一个Group中
+
+**关键特点**:
+- **为每个vgroup创建副本**：如果有3个vgroup，就创建3个子计划副本
+- **每个副本只包含一个vgroup**：每个子计划副本的Scan节点只包含一个vgroup信息
+- **真正的数据流切分**：这是真正的数据流切分，将数据分布到多个节点
+
+**代码位置**:
+```89:105:source/libs/planner/src/planScaleOut.c
+static int32_t scaleOutByVgroups(SScaleOutContext* pCxt, SLogicSubplan* pSubplan, int32_t level, SNodeList* pGroup) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < pSubplan->pVgroupList->numOfVgroups; ++i) {
+    SLogicSubplan* pNewSubplan = singleCloneSubLogicPlan(pCxt, pSubplan, level);
+    if (NULL == pNewSubplan) {
+      return terrno;
+    }
+    code = setScanVgroup(pNewSubplan->pNode, pSubplan->pVgroupList->vgroups + i);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = nodesListStrictAppend(pGroup, (SNode*)pNewSubplan);
+    }
+    if (TSDB_CODE_SUCCESS != code) {
+      break;
+    }
+  }
+  return code;
+}
+```
+
+#### 4.5.3 完整流程对比
+
+以 `SELECT * FROM stable` 为例，stable分布在3个vgroup（vg1, vg2, vg3）上：
+
+**步骤1: 切分阶段（stableSplit）**
+
+切分前:
+```
+Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])
+```
+
+切分后:
+```
+Exchange
+  └─ Subplan (type: SCAN, pVgroupList: [vg1, vg2, vg3])  // 只有一个子计划
+      └─ Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])  // 包含所有vgroup
+```
+
+**步骤2: 扩展阶段（scaleOutLogicPlan）**
+
+扩展前:
+```
+Subplan (type: SCAN, pVgroupList: [vg1, vg2, vg3])
+  └─ Scan (stable: s1, pVgroupList: [vg1, vg2, vg3])
+```
+
+扩展后:
+```
+Group0: [
+  Subplan1 (pVgroupList: [vg1])  // 为vg1创建副本
+    └─ Scan (stable: s1, pVgroupList: [vg1]),  // 只包含vg1
+  Subplan2 (pVgroupList: [vg2])  // 为vg2创建副本
+    └─ Scan (stable: s1, pVgroupList: [vg2]),  // 只包含vg2
+  Subplan3 (pVgroupList: [vg3])  // 为vg3创建副本
+    └─ Scan (stable: s1, pVgroupList: [vg3])   // 只包含vg3
+]
+```
+
+#### 4.5.4 核心区别总结
+
+| 特性 | stableSplit中的Scan切分 | 计划扩展 |
+|------|------------------------|---------|
+| **阶段** | 切分阶段（splitLogicPlan） | 扩展阶段（scaleOutLogicPlan） |
+| **子计划数量** | 只创建1个子计划 | 为每个vgroup创建1个副本 |
+| **vgroup信息** | 子计划包含所有vgroup | 每个副本只包含1个vgroup |
+| **Scan节点** | Scan节点包含所有vgroup | 每个副本的Scan节点只包含1个vgroup |
+| **目的** | 创建分布式执行的逻辑结构 | 创建物理执行计划，实现数据并行 |
+| **Exchange节点** | 创建Exchange节点 | 不创建新节点，使用已有的Exchange |
+| **职责** | 算子结构的切分 | 数据分布的扩展 |
+
+**设计原因**:
+1. **职责分离**：切分阶段关注算子结构，扩展阶段关注数据分布
+2. **灵活性**：可以在切分后、扩展前进行其他优化
+3. **可扩展性**：可以独立扩展切分规则或扩展策略
+
+### 4.6 切分后的结构
 
 切分后会创建以下类型的节点和子计划：
 
 - Exchange节点: 用于数据交换，连接扫描子计划和合并节点
 - Merge节点: 用于合并多个子计划的结果（Merge、SortMerge等）
-- Scan子计划: 在各个vgroup上执行的扫描子计划，包含完整的算子链
+- Scan子计划: 在各个vgroup上执行的扫描子计划，包含完整的算子链（切分阶段创建，扩展阶段按vgroup复制）
 
 ## 五、逻辑计划扩展 (scaleOutLogicPlan)
 
